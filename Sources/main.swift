@@ -1,4 +1,5 @@
 import AppKit
+import UniformTypeIdentifiers
 
 struct Sample: Codable {
     var point: CGPoint
@@ -274,61 +275,6 @@ struct Lasso {
     }
 }
 
-struct Sheet: Codable {
-    var id = UUID()
-    var template: PaperStyle?
-
-}
-
-struct Notebook: Codable {
-    var name: String
-    var template: PaperStyle?
-    var sheets = [Sheet()]
-    var archivedSheets: [Sheet]?
-
-    var style: PaperStyle { template ?? sheets.first?.template ?? .grid }
-}
-
-struct Library: Codable {
-    var notebooks = [Notebook(name: "Моя тетрадь")]
-    var archivedNotebooks: [Notebook]?
-    var notebookIndex = 0
-    var sheetIndex = 0
-
-    static let directory = URL.applicationSupportDirectory
-        .appendingPathComponent("HandNotes", isDirectory: true)
-    static let file = directory.appendingPathComponent("library.json")
-
-    static func load() throws -> Library {
-        guard FileManager.default.fileExists(atPath: file.path) else {
-            let library = Library()
-            let legacy = directory.appendingPathComponent("page.json")
-            if FileManager.default.fileExists(atPath: legacy.path) {
-                try Data(contentsOf: legacy).write(to: sheetFile(library.notebooks[0].sheets[0]), options: .atomic)
-            }
-            try library.save()
-            return library
-        }
-        let library = try JSONDecoder().decode(Library.self, from: Data(contentsOf: file))
-        if library.notebooks.isEmpty { return library }
-        guard library.notebooks.indices.contains(library.notebookIndex),
-              library.notebooks.allSatisfy({ !$0.sheets.isEmpty }),
-              library.notebooks[library.notebookIndex].sheets.indices.contains(library.sheetIndex) else {
-            throw CocoaError(.fileReadCorruptFile)
-        }
-        return library
-    }
-
-    static func sheetFile(_ sheet: Sheet) -> URL {
-        directory.appendingPathComponent(sheet.id.uuidString + ".json")
-    }
-
-    func save() throws {
-        try FileManager.default.createDirectory(at: Self.directory, withIntermediateDirectories: true)
-        try JSONEncoder().encode(self).write(to: Self.file, options: .atomic)
-    }
-}
-
 private struct SelectionFrame {
     var center: CGPoint
     var size: CGSize
@@ -501,12 +447,10 @@ final class Paper: NSView {
 
     override var undoManager: UndoManager? { history }
 
-    func open(_ sheet: Sheet, style: PaperStyle) throws {
-        let url = Library.sheetFile(sheet)
-        let contents = FileManager.default.fileExists(atPath: url.path)
-            ? try JSONDecoder().decode([Stroke].self, from: Data(contentsOf: url))
-            : []
-        self.style = style
+    func open(_ sheet: Sheet, in notebook: Notebook) throws {
+        let url = try notebook.pageURL(sheet)
+        let contents = try NotebookStorage.readPage(at: url)
+        self.style = notebook.style
         fileURL = url
         strokes = contents
         clearSelection()
@@ -530,9 +474,7 @@ final class Paper: NSView {
         guard hasUnsavedChanges else { return true }
         guard let fileURL else { return false }
         do {
-            try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(),
-                                                    withIntermediateDirectories: true)
-            try JSONEncoder().encode(strokes).write(to: fileURL, options: .atomic)
+            try NotebookStorage.writePage(strokes, at: fileURL)
             hasUnsavedChanges = false
             return true
         } catch {
@@ -1096,6 +1038,65 @@ final class App: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private let welcome = NSView()
     private let welcomeTitle = NSTextField(labelWithString: "Твои конспекты")
     private var isWelcome = false
+    private var pendingDocuments: [URL] = []
+    private var finishedLaunching = false
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard finishedLaunching else {
+            pendingDocuments.append(contentsOf: urls)
+            return
+        }
+        openDocuments(urls)
+    }
+
+    private func openDocuments(_ urls: [URL]) {
+        for url in urls where url.pathExtension.lowercased() == NotebookStorage.suffix {
+            guard var next = library else {
+                showLibraryError("Не удалось открыть библиотеку тетрадей.")
+                return
+            }
+            do {
+                let location = url.resolvingSymlinksInPath().standardizedFileURL
+                let opened = try NotebookStorage.open(location)
+                if let index = next.notebooks.firstIndex(where: {
+                    NotebookStorage.resolve($0)?.resolvingSymlinksInPath().standardizedFileURL.path == location.path
+                }) {
+                    next.notebooks[index] = opened
+                    next.notebookIndex = index
+                } else if let id = opened.documentID,
+                          let missing = next.notebooks.firstIndex(where: {
+                              $0.documentID == id && NotebookStorage.resolve($0) == nil
+                          }) {
+                    next.notebooks[missing] = opened
+                    next.notebookIndex = missing
+                } else {
+                    next.notebooks.append(opened)
+                    next.notebookIndex = next.notebooks.count - 1
+                }
+                next.sheetIndex = 0
+                navigate(to: next)
+            } catch {
+                showLibraryError("Не удалось открыть «\(url.lastPathComponent)».")
+                return
+            }
+        }
+    }
+
+    @objc private func chooseNotebookFile() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [UTType(exportedAs: "local.handnotes.notebook", conformingTo: .package)]
+        panel.treatsFilePackagesAsDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.beginSheetModal(for: window) { [weak self] result in
+            if result == .OK, let url = panel.url { self?.openDocuments([url]) }
+        }
+    }
+
+    @objc private func revealNotebookFiles() {
+        let folder = Library.notebooksFolder()
+        guard FileManager.default.fileExists(atPath: folder.path) else { return }
+        NSWorkspace.shared.open(folder)
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         buildMenu()
@@ -1214,11 +1215,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         redo.isEnabled = false
         do {
             let stored = try Library.load()
+            library = stored
             if !stored.notebooks.isEmpty {
                 let notebook = stored.notebooks[stored.notebookIndex]
-                try paper.open(notebook.sheets[stored.sheetIndex], style: notebook.style)
+                try paper.open(notebook.sheets[stored.sheetIndex], in: notebook)
             }
-            library = stored
         } catch {
             showStatus("Не удалось открыть тетради.")
         }
@@ -1262,6 +1263,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         layoutPaper()
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        finishedLaunching = true
+        let launchDocuments = pendingDocuments
+        pendingDocuments.removeAll()
+        openDocuments(launchDocuments)
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
@@ -1652,7 +1657,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         guard !drawer.isHidden else { return }
         for row in sheetRows.arrangedSubviews { row.removeFromSuperview() }
         for (index, sheet) in notebook.sheets.enumerated() {
-            let preview = SheetPreview(image: thumbnail(sheet, style: notebook.style), index: index,
+            let preview = SheetPreview(image: thumbnail(sheet, in: notebook), index: index,
                                        selected: index == library.sheetIndex, target: self,
                                        openAction: #selector(changeSheet(_:)), deleteAction: #selector(confirmDeleteSheet(_:)))
             sheetRows.addArrangedSubview(preview)
@@ -1667,9 +1672,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         sheetDocument.scrollToVisible(visible)
     }
 
-    private func thumbnail(_ sheet: Sheet, style: PaperStyle) -> NSImage {
-        let url = Library.sheetFile(sheet)
-        let strokes = (try? JSONDecoder().decode([Stroke].self, from: Data(contentsOf: url))) ?? []
+    private func thumbnail(_ sheet: Sheet, in notebook: Notebook) -> NSImage {
+        let style = notebook.style
+        let strokes = (try? NotebookStorage.readPage(at: notebook.pageURL(sheet))) ?? []
         let size = SheetPreview.pageSize
         return NSImage(size: size, flipped: true) { rect in
             guard let context = NSGraphicsContext.current?.cgContext else { return false }
@@ -1716,7 +1721,17 @@ final class App: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         notebook.template = notebook.style
         let removed = notebook.sheets.remove(at: index)
         notebook.archivedSheets = (notebook.archivedSheets ?? []) + [removed]
-        if notebook.sheets.isEmpty { notebook.sheets.append(Sheet()) }
+        if notebook.sheets.isEmpty {
+            let sheet = Sheet()
+            do {
+                guard let package = NotebookStorage.resolve(notebook) else { throw CocoaError(.fileNoSuchFile) }
+                try NotebookStorage.writePage([], at: NotebookStorage.pageURL(sheet, in: package))
+            } catch {
+                showLibraryError("Не удалось создать пустой лист.")
+                return
+            }
+            notebook.sheets.append(sheet)
+        }
         next.notebooks[next.notebookIndex] = notebook
         if index < next.sheetIndex { next.sheetIndex -= 1 }
         next.sheetIndex = min(next.sheetIndex, notebook.sheets.count - 1)
@@ -1724,7 +1739,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             navigate(to: next)
         } else {
             do {
-                try next.save()
+                try next.save(changedNotebook: next.notebookIndex)
                 library = next
                 refreshNavigation()
             } catch {
@@ -1802,7 +1817,13 @@ final class App: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                 DispatchQueue.main.async { self.nameNotebook(style: style) }
                 return
             }
-            next.notebooks.append(Notebook(name: name, template: style))
+            do {
+                let notebook = try NotebookStorage.create(Notebook(name: name, template: style), in: Library.notebooksFolder())
+                next.notebooks.append(notebook)
+            } catch {
+                self.showLibraryError("Не удалось создать файл тетради.")
+                return
+            }
             next.notebookIndex = next.notebooks.count - 1
             next.sheetIndex = 0
             self.navigate(to: next)
@@ -1811,26 +1832,45 @@ final class App: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     @objc private func createSheet() {
         guard var next = library else { return }
-        next.notebooks[next.notebookIndex].sheets.append(Sheet())
+        let sheet = Sheet()
+        do {
+            let notebook = next.notebooks[next.notebookIndex]
+            guard let package = NotebookStorage.resolve(notebook) else { throw CocoaError(.fileNoSuchFile) }
+            _ = try NotebookStorage.open(package)
+            try NotebookStorage.writePage([], at: NotebookStorage.pageURL(sheet, in: package))
+        } catch {
+            showStatus("Не удалось создать лист.")
+            return
+        }
+        next.notebooks[next.notebookIndex].sheets.append(sheet)
         next.sheetIndex = next.notebooks[next.notebookIndex].sheets.count - 1
         navigate(to: next)
     }
 
-    private func navigate(to next: Library) {
+    private func navigate(to proposed: Library) {
+        var next = proposed
         defer { refreshNavigation() }
         guard paper.save(), let previous = library else { return }
         let oldNotebook = previous.notebooks.indices.contains(previous.notebookIndex)
             ? previous.notebooks[previous.notebookIndex] : nil
-        let notebook = next.notebooks[next.notebookIndex]
+        var notebook = next.notebooks[next.notebookIndex]
         do {
-            try paper.open(notebook.sheets[next.sheetIndex], style: notebook.style)
+            guard let url = NotebookStorage.resolve(notebook) else { throw CocoaError(.fileNoSuchFile) }
+            let relocated = try NotebookStorage.open(url)
+            if url.path != notebook.packageURL?.path {
+                notebook.packageURL = relocated.packageURL
+                notebook.bookmark = relocated.bookmark
+                notebook.name = relocated.name
+                next.notebooks[next.notebookIndex] = notebook
+            }
+            try paper.open(notebook.sheets[next.sheetIndex], in: notebook)
         } catch {
             if isWelcome { showLibraryError("Не удалось открыть лист.") }
             else { showStatus("Не удалось открыть лист.") }
             return
         }
         do {
-            try next.save()
+            try next.save(changedNotebook: next.notebookIndex)
             library = next
             scroll.cancelMotion()
             scroll.contentView.scroll(to: .zero)
@@ -1839,7 +1879,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             showEditor()
             reveal(paper)
         } catch {
-            if let oldNotebook { try? paper.open(oldNotebook.sheets[previous.sheetIndex], style: oldNotebook.style) }
+            if let oldNotebook { try? paper.open(oldNotebook.sheets[previous.sheetIndex], in: oldNotebook) }
             if isWelcome { showLibraryError("Не удалось сохранить список тетрадей.") }
             else { showStatus("Не удалось сохранить список тетрадей.") }
         }
@@ -2180,6 +2220,13 @@ final class App: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         appItem.submenu = appMenu
         main.addItem(appItem)
 
+        let fileItem = NSMenuItem()
+        let file = NSMenu(title: "Файл")
+        file.addItem(withTitle: "Открыть тетрадь…", action: #selector(chooseNotebookFile), keyEquivalent: "o").target = self
+        file.addItem(withTitle: "Показать папку тетрадей в Finder", action: #selector(revealNotebookFiles), keyEquivalent: "").target = self
+        fileItem.submenu = file
+        main.addItem(fileItem)
+
         let editItem = NSMenuItem()
         let edit = NSMenu(title: "Правка")
         let undo = edit.addItem(withTitle: "Отменить", action: #selector(undoStroke), keyEquivalent: "z")
@@ -2207,8 +2254,13 @@ final class App: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     }
 }
 
+#if STORAGE_TEST
+try StorageChecks.run()
+#else
 let application = NSApplication.shared
 let delegate = App()
 application.delegate = delegate
 application.setActivationPolicy(.regular)
 application.run()
+
+#endif
