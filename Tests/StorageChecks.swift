@@ -110,6 +110,89 @@ enum StorageChecks {
         try badBytes.write(to: corruptPage)
         do { _ = try NotebookStorage.readPage(at: corruptPage) } catch { corrupt = true }
         try check(corrupt && Data(contentsOf: corruptPage) == badBytes, "Reject corrupted binary")
+        try checkPhotos(in: base)
         print("PASS: layout, migration, archives, round trip, isolated page saves, copying, renaming, and corruption. Ink: \(ink.count) → \(packedSize) bytes.")
+    }
+
+    static func checkPhotos(in base: URL) throws {
+        _ = NSApplication.shared
+        let photoRoot = base.appendingPathComponent("photo-check", isDirectory: true)
+        let note = try NotebookStorage.create(Notebook(name: "Pictures", template: .grid), in: photoRoot)
+        let sheet = note.sheets[0]
+        let page = try note.pageURL(sheet)
+        let oldInk = try Data(contentsOf: page)
+        try check(NotebookStorage.readPhotos(at: page).isEmpty, "Older ink-only pages open unchanged")
+
+        let pixels = CGContext(data: nil, width: 80, height: 40, bitsPerComponent: 8, bytesPerRow: 0,
+                               space: CGColorSpaceCreateDeviceRGB(),
+                               bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        pixels.setFillColor(red: 1, green: 0, blue: 0, alpha: 1)
+        pixels.fill(CGRect(x: 0, y: 0, width: 80, height: 20))
+        pixels.setFillColor(red: 0, green: 0, blue: 1, alpha: 1)
+        pixels.fill(CGRect(x: 0, y: 20, width: 80, height: 20))
+        let png = NSBitmapImageRep(cgImage: pixels.makeImage()!).representation(using: .png, properties: [:])!
+        let file = photoRoot.appendingPathComponent("fixture.png")
+        try png.write(to: file)
+        let pb = NSPasteboard(name: .init("handnotes.test." + UUID().uuidString))
+        defer { pb.releaseGlobally() }
+        pb.clearContents()
+        pb.setData(png, forType: .png)
+        let paper = Paper(frame: CGRect(origin: .zero, size: Paper.size))
+        try paper.open(sheet, in: note)
+        paper.selectionActive = true
+        paper.undoManager?.groupsByEvent = false
+        func change(_ work: () throws -> Void) rethrows {
+            paper.undoManager?.beginUndoGrouping()
+            defer { paper.undoManager?.endUndoGrouping() }
+            try work()
+        }
+
+        try change { try check(paper.pastePhoto(from: pb), "Paste image pixels from a named pasteboard") }
+        var pictures = try NotebookStorage.readPhotos(at: page)
+        try check(pictures.count == 1 && paper.hasPhotoSelection, "Pasted picture saved and selected")
+        let first = pictures[0].frame
+        try check(abs(first.width / first.height - 2) < 0.0001, "Original photo aspect fitted to the sheet")
+        let corner = CGPoint(x: first.maxX - 1, y: first.maxY - 1)
+        try change {
+            try check(paper.beginPhotoDrag(at: corner), "Bottom-right grip hit")
+            paper.finishPhotoDrag(at: CGPoint(x: corner.x - 75, y: corner.y - 37.5))
+        }
+        pictures = try NotebookStorage.readPhotos(at: page)
+        let resized = pictures[0].frame
+        try check(resized.width < first.width && resized.origin == first.origin &&
+                  abs(resized.width / resized.height - 2) < 0.0001, "Resize persisted proportionally")
+        let centre = CGPoint(x: resized.midX, y: resized.midY)
+        try change {
+            try check(paper.beginPhotoDrag(at: centre), "Photo interior hit")
+            paper.finishPhotoDrag(at: CGPoint(x: centre.x + 30, y: centre.y + 20))
+        }
+        let moved = try NotebookStorage.readPhotos(at: page)[0].frame
+        try check(moved.origin == CGPoint(x: resized.minX + 30, y: resized.minY + 20), "Move persisted")
+        paper.undoManager?.undo()
+        try check(NotebookStorage.readPhotos(at: page)[0].frame == resized, "Undo persisted")
+        paper.undoManager?.redo()
+        try check(NotebookStorage.readPhotos(at: page)[0].frame == moved, "Redo persisted")
+        try change { try check(paper.importPhoto(at: file), "Import a photo file") }
+        try check(NotebookStorage.readPhotos(at: page).count == 2, "File import adds a second picture")
+        change { paper.deleteSelection() }
+        try check(NotebookStorage.readPhotos(at: page).count == 1, "Delete selected picture")
+
+        pb.clearContents()
+        pb.writeObjects([file as NSURL])
+        try change { try check(paper.pastePhoto(from: pb), "Paste an image file copied in Finder") }
+        pb.clearContents()
+        pb.setString("normal text", forType: .string)
+        try check(!paper.pastePhoto(from: pb), "Plain text is not treated as an image")
+        try check(Data(contentsOf: page) == oldInk, "Image editing never rewrites ink")
+        let reopened = Paper(frame: CGRect(origin: .zero, size: Paper.size))
+        try reopened.open(sheet, in: note)
+        try check(NotebookStorage.readPhotos(at: page).count == 2, "Pictures reload with the page")
+        let copied = photoRoot.appendingPathComponent("Copied.handnotes", isDirectory: true)
+        try FileManager.default.copyItem(at: note.packageURL!, to: copied)
+        let copiedNote = try NotebookStorage.open(copied)
+        try check(NotebookStorage.readPhotos(at: copiedNote.pageURL(sheet)) == NotebookStorage.readPhotos(at: page),
+                  "Photos travel with their notebook package")
+        print("PASS: clipboard pixels, Finder clipboard, file import, resize, move, undo/redo, delete, reopen, notebook copy.")
+
     }
 }

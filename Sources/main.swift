@@ -1,4 +1,5 @@
 import AppKit
+import ImageIO
 import UniformTypeIdentifiers
 
 struct Sample: Codable {
@@ -322,6 +323,25 @@ final class Paper: NSView {
     override var acceptsFirstResponder: Bool { true }
 
     private var strokes: [Stroke] = []
+    private var photos: [PagePhoto] = []
+    private var photoCache: [UUID: NSImage] = [:]
+    private var selectedPhoto: UUID?
+    private var photoDrag: (start: CGPoint, original: CGRect, resizing: Bool)?
+    private var photosDirty = false
+    private static let imageTypes: [NSPasteboard.PasteboardType] = [
+        .png, .tiff, .init("public.jpeg"), .init("public.heic"), .init("com.compuserve.gif"), .init("org.webmproject.webp")
+    ]
+    private var selectedPhotoIndex: Int? { photos.firstIndex { $0.id == selectedPhoto } }
+    var hasPhotoSelection: Bool { selectedPhotoIndex != nil }
+    var canInsertPhoto: Bool { fileURL != nil }
+
+    private func clearPhotoSelection() {
+        guard selectedPhoto != nil else { return }
+        if let index = selectedPhotoIndex, let drag = photoDrag { photos[index].frame = drag.original }
+        selectedPhoto = nil
+        photoDrag = nil
+        needsDisplay = true
+    }
     private var active: Stroke?
     private var handPoint: CGPoint?
     var handActive = false { didSet { invalidateToolCursor() } }
@@ -351,7 +371,7 @@ final class Paper: NSView {
 
     var selectionActive = false {
         didSet {
-            if !selectionActive { clearSelection() }
+            if !selectionActive { clearSelection(); clearPhotoSelection() }
             invalidateToolCursor()
         }
     }
@@ -450,6 +470,11 @@ final class Paper: NSView {
     func open(_ sheet: Sheet, in notebook: Notebook) throws {
         let url = try notebook.pageURL(sheet)
         let contents = try NotebookStorage.readPage(at: url)
+        let savedPhotos = try NotebookStorage.readPhotos(at: url)
+        clearPhotoSelection()
+        photos = savedPhotos
+        photoCache.removeAll()
+        photosDirty = false
         self.style = notebook.style
         fileURL = url
         strokes = contents
@@ -471,11 +496,17 @@ final class Paper: NSView {
 
     @discardableResult
     func save() -> Bool {
-        guard hasUnsavedChanges else { return true }
+        guard hasUnsavedChanges || photosDirty else { return true }
         guard let fileURL else { return false }
         do {
-            try NotebookStorage.writePage(strokes, at: fileURL)
-            hasUnsavedChanges = false
+            if hasUnsavedChanges {
+                try NotebookStorage.writePage(strokes, at: fileURL)
+                hasUnsavedChanges = false
+            }
+            if photosDirty {
+                try NotebookStorage.writePhotos(photos, at: fileURL)
+                photosDirty = false
+            }
             return true
         } catch {
             onStatus?("Не удалось сохранить лист.")
@@ -501,6 +532,12 @@ final class Paper: NSView {
         context.setFillColor(Theme.paper.cgColor)
         context.fill(dirtyRect)
         style.draw(in: context, rect: dirtyRect)
+        for photo in photos where photo.frame.intersects(dirtyRect) {
+            if let image = photoCache[photo.id] ?? NSImage(data: photo.png) {
+                photoCache[photo.id] = image
+                image.draw(in: photo.frame, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+            }
+        }
         let ink = Theme.ink.cgColor
         context.setFillColor(ink)
         context.setStrokeColor(ink)
@@ -517,6 +554,20 @@ final class Paper: NSView {
             context.restoreGState()
         }
         active?.draw(in: context, dirty: dirtyRect)
+        if let index = selectedPhotoIndex, selectionActive {
+            let frame = photos[index].frame
+            let unit = handleUnit
+            let side = 10 * unit
+            let grip = CGRect(x: frame.maxX - side, y: frame.maxY - side, width: side, height: side)
+            context.saveGState()
+            context.setLineWidth(1.5 * unit)
+            context.setStrokeColor(Theme.accent.cgColor)
+            context.stroke(frame)
+            context.setFillColor(Theme.paper.cgColor)
+            context.fill(grip)
+            context.stroke(grip)
+            context.restoreGState()
+        }
         if hasSelection {
             drawSelectionFrame(selectedFrame.applying(transform), in: context)
         }
@@ -609,6 +660,8 @@ final class Paper: NSView {
         } else if selectionActive {
             let point = convert(event.locationInWindow, from: nil)
             if beginSelectionDrag(at: point) { return }
+            if beginPhotoDrag(at: point) { return }
+            clearPhotoSelection()
             clearSelection()
             selectingLasso = true
             lasso = Lasso(points: [point])
@@ -627,6 +680,10 @@ final class Paper: NSView {
             let point = event.locationInWindow
             handPoint = point
             onPan?(CGPoint(x: point.x - previous.x, y: point.y - previous.y))
+            return
+        }
+        if photoDrag != nil {
+            updatePhotoDrag(to: convert(event.locationInWindow, from: nil))
             return
         }
         if selectionDrag != nil {
@@ -655,6 +712,11 @@ final class Paper: NSView {
             handPoint = nil
             onPanEnded?()
             invalidateToolCursor()
+            setPressedCursor(at: convert(event.locationInWindow, from: nil))
+            return
+        }
+        if photoDrag != nil {
+            finishPhotoDrag(at: convert(event.locationInWindow, from: nil))
             setPressedCursor(at: convert(event.locationInWindow, from: nil))
             return
         }
@@ -758,6 +820,13 @@ final class Paper: NSView {
     }
 
     func deleteSelection() {
+        if let index = selectedPhotoIndex {
+            let previous = photos
+            clearPhotoSelection()
+            photos.remove(at: index)
+            recordPhotos(previous)
+            return
+        }
         guard hasSelection else { return }
         let previous = strokes
         strokes = strokes.enumerated().compactMap { selection.contains($0.offset) ? nil : $0.element }
@@ -787,6 +856,94 @@ final class Paper: NSView {
         record(previous)
         if selectionActive { selection = IndexSet(integersIn: previous.count..<strokes.count) }
         needsDisplay = true
+    }
+
+    func canPastePhoto(from pasteboard: NSPasteboard = .general) -> Bool {
+        fileURL != nil && pasteboard.availableType(from: Self.imageTypes + [.fileURL]) != nil
+    }
+
+    @discardableResult
+    func pastePhoto(from pasteboard: NSPasteboard = .general) -> Bool {
+        guard canPastePhoto(from: pasteboard) else { return false }
+        for item in pasteboard.pasteboardItems ?? [] {
+            for type in Self.imageTypes {
+                if let data = item.data(forType: type),
+                   let source = CGImageSourceCreateWithData(data as CFData, nil), insertPhoto(source) { return true }
+            }
+            if let value = item.string(forType: .fileURL), let url = URL(string: value),
+               url.isFileURL, importPhoto(at: url) { return true }
+        }
+        return false
+    }
+
+    @discardableResult
+    func importPhoto(at url: URL) -> Bool {
+        guard url.isFileURL, let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return false }
+        return insertPhoto(source)
+    }
+
+    private func insertPhoto(_ source: CGImageSource) -> Bool {
+        guard fileURL != nil, let result = PagePhoto.imageData(from: source) else { return false }
+        let shown = visibleRect.intersection(bounds)
+        let area = shown.width > 20 && shown.height > 20 ? shown : bounds
+        guard area.width > 0 && area.height > 0 else { return false }
+        let frame = PagePhoto.initialFrame(for: result.size, in: area, page: bounds)
+        clearSelection()
+        clearPhotoSelection()
+        let previous = photos
+        let photo = PagePhoto(id: UUID(), png: result.png, frame: frame)
+        photos.append(photo)
+        selectedPhoto = photo.id
+        recordPhotos(previous)
+        return true
+    }
+
+    @discardableResult
+    func beginPhotoDrag(at point: CGPoint) -> Bool {
+        let unit = handleUnit
+        let existing = selectedPhotoIndex
+        let cornerHit = existing.map {
+            let frame = photos[$0].frame
+            return abs(point.x - frame.maxX) <= 12 * unit && abs(point.y - frame.maxY) <= 12 * unit
+        } ?? false
+        guard let index = cornerHit ? existing : photos.lastIndex(where: { $0.frame.contains(point) }) else { return false }
+        clearSelection()
+        selectedPhoto = photos[index].id
+        photoDrag = (point, photos[index].frame, cornerHit)
+        if !cornerHit && window?.isKeyWindow == true { NSCursor.closedHand.set() }
+        needsDisplay = true
+        return true
+    }
+
+    private func updatePhotoDrag(to point: CGPoint) {
+        guard let drag = photoDrag, let index = selectedPhotoIndex else { return }
+        let delta = CGPoint(x: point.x - drag.start.x, y: point.y - drag.start.y)
+        photos[index].frame = PagePhoto.adjusted(drag.original, by: delta, resizing: drag.resizing, within: bounds)
+        needsDisplay = true
+    }
+
+    func finishPhotoDrag(at point: CGPoint) {
+        updatePhotoDrag(to: point)
+        guard let drag = photoDrag, let index = selectedPhotoIndex else { return }
+        photoDrag = nil
+        guard photos[index].frame != drag.original else { return }
+        var previous = photos
+        previous[index].frame = drag.original
+        recordPhotos(previous)
+    }
+
+    private func recordPhotos(_ previous: [PagePhoto]) {
+        photosDirty = true
+        photoCache = photoCache.filter { entry in photos.contains { $0.id == entry.key } }
+        history.registerUndo(withTarget: self) { paper in
+            paper.clearPhotoSelection()
+            let current = paper.photos
+            paper.photos = previous
+            paper.recordPhotos(current)
+        }
+        needsDisplay = true
+        onHistoryChange?()
+        save()
     }
 
     private func updateShape(to point: CGPoint, placeOnTap: Bool = false) {
@@ -1674,7 +1831,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     private func thumbnail(_ sheet: Sheet, in notebook: Notebook) -> NSImage {
         let style = notebook.style
-        let strokes = (try? NotebookStorage.readPage(at: notebook.pageURL(sheet))) ?? []
+        let url = try? notebook.pageURL(sheet)
+        let strokes = url.flatMap { try? NotebookStorage.readPage(at: $0) } ?? []
+        let photos = url.flatMap { try? NotebookStorage.readPhotos(at: $0) } ?? []
         let size = SheetPreview.pageSize
         return NSImage(size: size, flipped: true) { rect in
             guard let context = NSGraphicsContext.current?.cgContext else { return false }
@@ -1686,6 +1845,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             context.setFillColor(Theme.paper.cgColor)
             context.fill(page)
             style.draw(in: context, rect: page)
+            for photo in photos {
+                NSImage(data: photo.png)?.draw(in: photo.frame, from: .zero, operation: .sourceOver,
+                                                fraction: 1, respectFlipped: true, hints: nil)
+            }
             context.setFillColor(Theme.ink.cgColor)
             context.setStrokeColor(Theme.ink.cgColor)
             for stroke in strokes { stroke.draw(in: context, dirty: page) }
@@ -2072,10 +2235,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             return event
         }
         guard !isWelcome, event.window === window,
+              !(window.firstResponder is NSTextView),
               event.modifierFlags.intersection([.command, .control, .option]).isEmpty else { return event }
         switch event.keyCode {
         case 51, 117:
-            guard paper.hasSelection else { return event }
+            guard paper.hasSelection || paper.hasPhotoSelection else { return event }
             paper.deleteSelection()
         case 14:
             if !eraserKeyHeld && !event.isARepeat {
@@ -2192,13 +2356,51 @@ final class App: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         window.makeFirstResponder(paper)
     }
 
-    @objc private func copyInk() { if !isWelcome { paper.copySelection() } }
-    @objc private func pasteInk() { if !isWelcome { paper.pasteInk() } }
+    @objc private func copyInk() {
+        if let editor = NSApp.keyWindow?.firstResponder as? NSTextView { editor.copy(nil); return }
+        if !isWelcome { paper.copySelection() }
+    }
+
+    @objc private func pasteInk() {
+        if let editor = NSApp.keyWindow?.firstResponder as? NSTextView { editor.paste(nil); return }
+        guard !isWelcome else { return }
+        if paper.canPasteInk { paper.pasteInk() }
+        else if paper.pastePhoto() { activatePhotoSelection() }
+        else { showStatus("В буфере нет поддерживаемого изображения.") }
+    }
+
+    @objc private func choosePhoto() {
+        guard !isWelcome, paper.canInsertPhoto else { return }
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.image]
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.beginSheetModal(for: window) { [weak self] result in
+            guard let self, result == .OK, let url = panel.url else { return }
+            if self.paper.importPhoto(at: url) { self.activatePhotoSelection() }
+            else { self.showStatus("Не удалось открыть изображение.") }
+        }
+    }
+
+    private func activatePhotoSelection() {
+        // Unlike regular tool switching, keep the just-inserted photo selected.
+        handSelected = false
+        handKeyHeld = false
+        eraserKeyHeld = false
+        paper.eraser = false
+        paper.shapeTool = nil
+        paper.selectionActive = true
+        hideToolSettings()
+        updatePaletteAppearance()
+        window.makeFirstResponder(paper)
+    }
 
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        let editor = NSApp.keyWindow?.firstResponder as? NSTextView
         switch item.action {
-        case #selector(copyInk): return !isWelcome && paper.hasSelection
-        case #selector(pasteInk): return !isWelcome && paper.canPasteInk
+        case #selector(copyInk): return editor != nil || (!isWelcome && paper.hasSelection)
+        case #selector(pasteInk): return editor != nil || (!isWelcome && (paper.canPasteInk || paper.canPastePhoto()))
+        case #selector(choosePhoto): return !isWelcome && paper.canInsertPhoto
         default: return true
         }
     }
@@ -2237,6 +2439,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         edit.addItem(.separator())
         edit.addItem(withTitle: "Копировать", action: #selector(copyInk), keyEquivalent: "c").target = self
         edit.addItem(withTitle: "Вставить", action: #selector(pasteInk), keyEquivalent: "v").target = self
+        let photo = edit.addItem(withTitle: "Вставить изображение из файла…", action: #selector(choosePhoto), keyEquivalent: "i")
+        photo.keyEquivalentModifierMask = [.command, .shift]
+        photo.target = self
         editItem.submenu = edit
         main.addItem(editItem)
         let viewItem = NSMenuItem()

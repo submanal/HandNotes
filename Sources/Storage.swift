@@ -1,4 +1,56 @@
 import AppKit
+import ImageIO
+import UniformTypeIdentifiers
+
+struct PagePhoto: Codable, Equatable {
+    let id: UUID
+    let png: Data
+    var frame: CGRect
+
+    static func imageData(from source: CGImageSource) -> (png: Data, size: CGSize)? {
+        guard CGImageSourceGetType(source).map({ UTType($0 as String)?.conforms(to: .image) == true }) == true,
+              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: 4096,
+                kCGImageSourceShouldCacheImmediately: true
+              ] as CFDictionary) else { return nil }
+        let bytes = NSMutableData()
+        guard let output = CGImageDestinationCreateWithData(bytes, UTType.png.identifier as CFString, 1, nil) else { return nil }
+        // Re-encode pixels only; do not keep the source path, EXIF or GPS metadata.
+        CGImageDestinationAddImage(output, image, nil)
+        guard CGImageDestinationFinalize(output) else { return nil }
+        return (bytes as Data, CGSize(width: image.width, height: image.height))
+    }
+
+    static func initialFrame(for pixels: CGSize, in area: CGRect, page: CGRect) -> CGRect {
+        let targetWidth = min(page.width * 0.62, area.width * 0.82)
+        let targetHeight = min(page.height * 0.42, area.height * 0.82)
+        let scale = min(targetWidth / pixels.width, targetHeight / pixels.height)
+        let size = CGSize(width: pixels.width * scale, height: pixels.height * scale)
+        return CGRect(x: area.midX - size.width / 2, y: area.midY - size.height / 2,
+                      width: size.width, height: size.height)
+    }
+
+    static func adjusted(_ frame: CGRect, by delta: CGPoint, resizing: Bool, within page: CGRect) -> CGRect {
+        if !resizing {
+            let x = min(page.maxX - frame.width, max(page.minX, frame.minX + delta.x))
+            let y = min(page.maxY - frame.height, max(page.minY, frame.minY + delta.y))
+            return CGRect(origin: CGPoint(x: x, y: y), size: frame.size)
+        }
+        let w = frame.width, h = frame.height
+        let ratio = 1 + (delta.x * w + delta.y * h) / (w * w + h * h)
+        let maxScale = min((page.maxX - frame.minX) / w, (page.maxY - frame.minY) / h)
+        let minScale = min(1, 24 / max(w, h))
+        let scale = min(maxScale, max(minScale, ratio))
+        return CGRect(origin: frame.origin, size: CGSize(width: w * scale, height: h * scale))
+    }
+
+    var isValid: Bool {
+        [frame.origin.x, frame.origin.y, frame.width, frame.height].allSatisfy { $0.isFinite }
+            && frame.width > 0 && frame.height > 0 && !png.isEmpty
+    }
+}
 
 struct Sheet: Codable, Equatable {
     var id = UUID()
@@ -109,6 +161,32 @@ enum NotebookStorage {
         try validate(url.deletingLastPathComponent(), directory: true)
         if files.fileExists(atPath: url.path) { try validate(url, directory: false) }
         try encode(Page(version: version, strokes: strokes.map(PackedStroke.init))).write(to: url, options: .atomic)
+    }
+
+    private static func photoURL(for page: URL) -> URL {
+        page.deletingPathExtension().appendingPathExtension("photos")
+    }
+
+    static func readPhotos(at page: URL) throws -> [PagePhoto] {
+        let url = photoURL(for: page)
+        guard files.fileExists(atPath: url.path) else { return [] }
+        try validate(url.deletingLastPathComponent().deletingLastPathComponent(), directory: true)
+        try validate(url.deletingLastPathComponent(), directory: true)
+        try validate(url, directory: false)
+        let photos = try PropertyListDecoder().decode([PagePhoto].self, from: Data(contentsOf: url))
+        guard photos.allSatisfy({ $0.isValid }), Set(photos.map { $0.id }).count == photos.count else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        return photos
+    }
+
+    static func writePhotos(_ photos: [PagePhoto], at page: URL) throws {
+        let url = photoURL(for: page)
+        try validate(url.deletingLastPathComponent().deletingLastPathComponent(), directory: true)
+        try validate(url.deletingLastPathComponent(), directory: true)
+        try validate(page, directory: false)
+        if files.fileExists(atPath: url.path) { try validate(url, directory: false) }
+        try encode(photos).write(to: url, options: .atomic)
     }
 
     private static func readManifest(at package: URL) throws -> Manifest {
