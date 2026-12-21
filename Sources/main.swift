@@ -188,12 +188,13 @@ struct Stroke: Codable {
         return result
     }
 
-    func draw(in context: CGContext, dirty: CGRect, highlighted: Bool = false) {
+    func draw(in context: CGContext, dirty: CGRect, highlighted: Bool = false,
+              usesLightPaper: Bool? = nil, lightInk: CGColor? = nil) {
         guard let first = samples.first else { return }
         let storedColor = ink?.color ?? .white
         // Neutral white writing stays legible when the paper changes to light.
-        let color = (!Theme.isDark && (storedColor == .white || storedColor == .standardWhite)
-                     ? Theme.ink : storedColor.color).cgColor
+        let color = ((usesLightPaper ?? !Theme.isDark) && (storedColor == .white || storedColor == .standardWhite))
+            ? (lightInk ?? Theme.ink.cgColor) : storedColor.color.cgColor
         context.saveGState()
         let opacity = penKind.opacity
         if opacity < 1 {
@@ -462,6 +463,7 @@ final class Paper: NSView {
     var onContact: (() -> Void)?
     var onStatus: ((String) -> Void)?
     var onHistoryChange: (() -> Void)?
+    var onPageSaved: ((URL) -> Void)?
     private var fileURL: URL?
     private var hasUnsavedChanges = false
 
@@ -507,6 +509,7 @@ final class Paper: NSView {
                 try NotebookStorage.writePhotos(photos, at: fileURL)
                 photosDirty = false
             }
+            onPageSaved?(fileURL)
             return true
         } catch {
             onStatus?("Не удалось сохранить лист.")
@@ -1189,8 +1192,22 @@ final class App: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private var paperTiles: [PaperTile] = []
     private var sizeMarkers: [NSView] = []
     private let welcomeLogo = NSImageView()
-    private let sheetRows = NSStackView()
-    private let sheetDocument = Desk()
+    private let sheetList = NSScrollView()
+    private let sheetDocument = Desk(frame: CGRect(x: 0, y: 0, width: 134, height: 0))
+    private let sheetRowStride = SheetPreview.rowHeight + 10
+    private var drawerNeedsSelection = true
+    private var visibleSheetRows: [Int: SheetPreview] = [:]
+    private let sheetThumbnails: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 64
+        return cache
+    }()
+    private let sheetThumbnailQueue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.maxConcurrentOperationCount = 1
+        queue.qualityOfService = .userInitiated
+        return queue
+    }()
     private let workspace = NSView()
     private let welcome = NSView()
     private let welcomeTitle = NSTextField(labelWithString: "Твои конспекты")
@@ -1256,6 +1273,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        prepareWindow()
+    }
+
+    private func prepareWindow(libraryRoot: URL = Library.directory, present: Bool = true) {
         buildMenu()
         window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 1000, height: 760),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable],
@@ -1364,6 +1385,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             self.updateToolControls()
         }
         paper.onStatus = { [weak self] in self?.showStatus($0) }
+        paper.onPageSaved = { [weak self] url in self?.invalidateThumbnail(at: url) }
         paper.onHistoryChange = { [weak self, weak undo, weak redo] in
             undo?.isEnabled = self?.paper.undoManager?.canUndo == true
             redo?.isEnabled = self?.paper.undoManager?.canRedo == true
@@ -1371,7 +1393,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         undo.isEnabled = false
         redo.isEnabled = false
         do {
-            let stored = try Library.load()
+            let stored = try Library.load(in: libraryRoot)
             library = stored
             if !stored.notebooks.isEmpty {
                 let notebook = stored.notebooks[stored.notebookIndex]
@@ -1418,13 +1440,87 @@ final class App: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         }
         content.layoutSubtreeIfNeeded()
         layoutPaper()
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        if present {
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
         finishedLaunching = true
         let launchDocuments = pendingDocuments
         pendingDocuments.removeAll()
         openDocuments(launchDocuments)
     }
+
+    #if STORAGE_TEST
+    static func runDrawerChecks(in root: URL) throws {
+        _ = NSApplication.shared
+        let fixture = try NotebookStorage.create(
+            Notebook(name: "Проверка панели", sheets: (0..<80).map { _ in Sheet() }),
+            in: Library.notebooksFolder(in: root))
+        try Library(notebooks: [fixture]).save(in: root)
+
+        let app = App()
+        app.prepareWindow(libraryRoot: root, present: false)
+        defer {
+            app.sheetThumbnailQueue.cancelAllOperations()
+            app.window.orderOut(nil)
+        }
+        app.showEditor()
+        app.pagesButton.performClick(nil)
+        try StorageChecks.check(app.drawerOpen && !app.drawer.isHidden, "Toolbar button opens the drawer")
+        try StorageChecks.check(app.visibleSheetRows[0] != nil && app.visibleSheetRows.count < 10,
+                                "Drawer only creates rows near the viewport")
+        let pageURL = try fixture.pageURL(fixture.sheets[0])
+        let previewKey = app.thumbnailKey(pageURL, style: fixture.style, isDark: Theme.isDark)
+        let deadline = Date().addingTimeInterval(2)
+        while app.sheetThumbnails.object(forKey: previewKey) == nil && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        try StorageChecks.check(app.sheetThumbnails.object(forKey: previewKey) != nil,
+                                "Visible pages receive a rendered thumbnail")
+        func checkCaption(_ title: String) throws {
+            guard let row = app.visibleSheetRows[0],
+                  let caption = row.subviews.compactMap({ $0 as? NSTextField }).first,
+                  let preview = row.subviews.compactMap({ $0 as? NSButton }).first(where: { $0.toolTip == title }),
+                  let pencil = row.subviews.compactMap({ $0 as? NSButton }).first(where: { $0.toolTip == "Переименовать лист" })
+            else { throw StorageChecks.Failure(message: "Expected preview, caption, and pencil") }
+            row.layoutSubtreeIfNeeded()
+            try StorageChecks.check(caption.stringValue == title && abs(caption.frame.midX - preview.frame.midX) < 0.01,
+                                    "Short and long sheet names are centered under the preview")
+            let labelRect = caption.alignmentRect(forFrame: caption.frame)
+            let pencilRect = pencil.alignmentRect(forFrame: pencil.frame)
+            try StorageChecks.check(abs(labelRect.maxX + 4 - pencilRect.minX) < 0.01
+                && abs(labelRect.midY - pencilRect.midY) < 0.01
+                && abs(preview.frame.minY - labelRect.maxY - 5) < 0.01
+                && row.bounds.contains(pencil.frame) && caption.frame.maxX < pencil.frame.minX,
+                                    "Pencil aligned with caption, with consistent horizontal and vertical gaps")
+            try StorageChecks.check(caption.frame.width > 0 && caption.lineBreakMode == .byTruncatingTail,
+                                    "Long captions truncate before the pencil")
+        }
+        try checkCaption("Лист 1")
+        let longTitle = "Очень длинное название листа: интегралы и разбор ошибок"
+        app.applySheetName(longTitle, sheetID: fixture.sheets[0].id, notebookID: fixture.documentID)
+        try checkCaption(longTitle)
+        app.applySheetName("Черновик", sheetID: fixture.sheets[0].id, notebookID: fixture.documentID)
+        let labels = app.visibleSheetRows[0]?.subviews.compactMap { ($0 as? NSTextField)?.stringValue } ?? []
+        try StorageChecks.check(labels.contains("Черновик"), "Renaming refreshes the visible caption immediately")
+        let reopened = try Library.load(in: root)
+        try StorageChecks.check(reopened.notebooks[0].sheets[0].name == "Черновик", "Renaming in the editor persists")
+
+        app.sheetDocument.scrollToVisible(CGRect(x: 0, y: 79 * app.sheetRowStride, width: 134, height: 177))
+        app.updateVisibleSheetRows()
+        try StorageChecks.check(app.visibleSheetRows[79] != nil && app.visibleSheetRows[0] == nil,
+                                "Scrolling reuses the viewport rather than rendering all eighty pages")
+        app.toggleDrawer()
+        app.toggleDrawer()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        try StorageChecks.check(app.drawerOpen && !app.drawer.isHidden && app.drawer.layer?.opacity == 1,
+                                "Reopening cancels a stale close")
+        app.toggleDrawer()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        try StorageChecks.check(!app.drawerOpen && app.drawer.isHidden, "Drawer finishes closing")
+        print("PASS: drawer toggle, viewport thumbnails, live rename, persistence, scroll, and interrupted close.")
+    }
+    #endif
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
@@ -1504,13 +1600,15 @@ final class App: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         let add = iconButton("plus", title: "Добавить лист", action: #selector(createSheet))
         let actions = NSStackView(views: [home, add])
         actions.distribution = .equalSpacing
-        let list = NSScrollView()
+        let list = sheetList
         list.drawsBackground = false
         list.documentView = sheetDocument
-        sheetDocument.addSubview(sheetRows)
-        sheetRows.orientation = .vertical
-        sheetRows.alignment = .centerX
-        sheetRows.spacing = 10
+        list.contentView.postsBoundsChangedNotifications = true
+        list.contentView.postsFrameChangedNotifications = true
+        for name in [NSView.boundsDidChangeNotification, NSView.frameDidChangeNotification] {
+            NotificationCenter.default.addObserver(self, selector: #selector(sheetViewportChanged(_:)),
+                                                   name: name, object: list.contentView)
+        }
         themeButton = iconButton("sun.max", title: "Светлая тема", action: #selector(toggleTheme))
         themeButton.controlSize = .small
         let footer = NSView()
@@ -1544,54 +1642,52 @@ final class App: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     @objc private func toggleDrawer() { setDrawer(open: !drawerOpen) }
 
     private func setDrawer(open: Bool, animated: Bool = true) {
+        guard drawerOpen != open || !animated else { return }
         drawerOpen = open
         drawerTransition += 1
         let transition = drawerTransition
         pagesButton.setAccessibilityLabel(open ? "Скрыть листы" : "Показать листы")
         pagesButton.contentTintColor = open ? Theme.accent : nil
-        drawer.layer?.removeAnimation(forKey: "foldDrawer")
+        let wasHidden = drawer.isHidden
+        if !open && wasHidden { return }
+        let layer = drawer.layer
+        let currentOpacity = wasHidden ? 0 : (layer?.presentation()?.opacity ?? layer?.opacity ?? 1)
+        let opacity: Float = open ? 1 : 0
+        layer?.removeAnimation(forKey: "drawerFade")
         if open {
             drawer.isHidden = false
             updateToolControls()
-            refreshNavigation()
-            reveal(drawer)
-            return
+            if drawerNeedsSelection {
+                workspace.layoutSubtreeIfNeeded()
+                scrollDrawerToSelection()
+            }
+            updateVisibleSheetRows()
         }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer?.opacity = opacity
+        CATransaction.commit()
         guard animated, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
-              let layer = drawer.layer, !drawer.isHidden else {
-            drawer.isHidden = true
-            updateToolControls()
+              let layer, abs(currentOpacity - opacity) > 0.01 else {
+            if !open {
+                drawer.isHidden = true
+                updateToolControls()
+            }
             return
         }
 
-        let button = pagesButton.convert(pagesButton.bounds, to: workspace)
-        let dx = button.midX - drawer.frame.midX
-        let dy = button.midY - drawer.frame.midY
-        let pull = CAKeyframeAnimation(keyPath: "transform")
-        pull.values = [
-            NSValue(caTransform3D: CATransform3DIdentity),
-            NSValue(caTransform3D: CATransform3DTranslate(CATransform3DMakeScale(0.82, 0.62, 1),
-                                                        dx * 0.22, dy * 0.31, 0)),
-            NSValue(caTransform3D: CATransform3DScale(CATransform3DMakeTranslation(dx, dy, 0), 0.13, 0.025, 1))
-        ]
-        pull.keyTimes = [0, 0.46, 1]
         let fade = CABasicAnimation(keyPath: "opacity")
-        fade.fromValue = 1
-        fade.toValue = 0
-        let animation = CAAnimationGroup()
-        animation.animations = [pull, fade]
-        animation.duration = 0.25
-        animation.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-        animation.fillMode = .forwards
-        animation.isRemovedOnCompletion = false
-        pull.duration = animation.duration
-        fade.duration = animation.duration
-        layer.add(animation, forKey: "foldDrawer")
-        DispatchQueue.main.asyncAfter(deadline: .now() + animation.duration) { [weak self] in
-            guard let self, !self.drawerOpen, self.drawerTransition == transition else { return }
-            self.drawer.isHidden = true
-            self.drawer.layer?.removeAnimation(forKey: "foldDrawer")
-            self.updateToolControls()
+        fade.fromValue = currentOpacity
+        fade.toValue = opacity
+        fade.duration = (open ? 0.15 : 0.12) * Double(abs(currentOpacity - opacity))
+        fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        layer.add(fade, forKey: "drawerFade")
+        if !open {
+            DispatchQueue.main.asyncAfter(deadline: .now() + fade.duration) { [weak self] in
+                guard let self, !self.drawerOpen, self.drawerTransition == transition else { return }
+                self.drawer.isHidden = true
+                self.updateToolControls()
+            }
         }
     }
 
@@ -1804,55 +1900,176 @@ final class App: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         eraserSizeLabel.stringValue = String(eraserSize.integerValue)
     }
 
-    private func refreshNavigation() {
+    private func refreshNavigation(revealSelection: Bool = true) {
+        clearSheetRows()
         guard let library, !library.notebooks.isEmpty else {
             window.title = "HandNotes"
+            sheetDocument.frame.size.height = 0
             return
         }
         let notebook = library.notebooks[library.notebookIndex]
         window.title = "HandNotes — " + notebook.name
-        guard !drawer.isHidden else { return }
-        for row in sheetRows.arrangedSubviews { row.removeFromSuperview() }
-        for (index, sheet) in notebook.sheets.enumerated() {
-            let preview = SheetPreview(image: thumbnail(sheet, in: notebook), index: index,
-                                       selected: index == library.sheetIndex, target: self,
-                                       openAction: #selector(changeSheet(_:)), deleteAction: #selector(confirmDeleteSheet(_:)))
-            sheetRows.addArrangedSubview(preview)
-            preview.widthAnchor.constraint(equalToConstant: 126).isActive = true
-            preview.heightAnchor.constraint(equalToConstant: SheetPreview.rowHeight).isActive = true
-        }
-        let stride = SheetPreview.rowHeight + sheetRows.spacing
-        let height = CGFloat(notebook.sheets.count) * stride - sheetRows.spacing
-        sheetDocument.frame = CGRect(x: 0, y: 0, width: 134, height: height)
-        sheetRows.frame = CGRect(x: 0, y: 0, width: 134, height: height)
-        let visible = CGRect(x: 0, y: CGFloat(library.sheetIndex) * stride, width: 134, height: SheetPreview.rowHeight)
-        sheetDocument.scrollToVisible(visible)
+        let height = max(0, CGFloat(notebook.sheets.count) * sheetRowStride - 10)
+        sheetDocument.frame.size = CGSize(width: 134, height: height)
+        if revealSelection { drawerNeedsSelection = true }
+        if drawerOpen && drawerNeedsSelection { scrollDrawerToSelection() }
+        updateVisibleSheetRows()
     }
 
-    private func thumbnail(_ sheet: Sheet, in notebook: Notebook) -> NSImage {
-        let style = notebook.style
-        let url = try? notebook.pageURL(sheet)
-        let strokes = url.flatMap { try? NotebookStorage.readPage(at: $0) } ?? []
-        let photos = url.flatMap { try? NotebookStorage.readPhotos(at: $0) } ?? []
-        let size = SheetPreview.pageSize
-        return NSImage(size: size, flipped: true) { rect in
-            guard let context = NSGraphicsContext.current?.cgContext else { return false }
-            context.saveGState()
-            defer { context.restoreGState() }
-            context.clip(to: rect)
-            context.scaleBy(x: rect.width / Paper.size.width, y: rect.height / Paper.size.height)
-            let page = CGRect(origin: .zero, size: Paper.size)
-            context.setFillColor(Theme.paper.cgColor)
-            context.fill(page)
-            style.draw(in: context, rect: page)
-            for photo in photos {
-                NSImage(data: photo.png)?.draw(in: photo.frame, from: .zero, operation: .sourceOver,
-                                                fraction: 1, respectFlipped: true, hints: nil)
+    private func clearSheetRows() {
+        for row in visibleSheetRows.values {
+            row.thumbnailJob?.cancel()
+            row.removeFromSuperview()
+        }
+        visibleSheetRows.removeAll()
+    }
+
+    private func scrollDrawerToSelection() {
+        guard let library, sheetList.contentView.bounds.height > 0 else { return }
+        drawerNeedsSelection = false
+        sheetDocument.scrollToVisible(CGRect(x: 0, y: CGFloat(library.sheetIndex) * sheetRowStride,
+                                             width: 134, height: SheetPreview.rowHeight))
+    }
+
+    @objc private func sheetViewportChanged(_ notification: Notification) { updateVisibleSheetRows() }
+
+    private func updateVisibleSheetRows() {
+        guard drawerOpen, let library, !library.notebooks.isEmpty else { return }
+        let notebook = library.notebooks[library.notebookIndex]
+        let viewport = sheetList.documentVisibleRect
+        guard viewport.height > 0, !notebook.sheets.isEmpty else { return }
+        let start = max(0, min(notebook.sheets.count, Int(floor(viewport.minY / sheetRowStride)) - 1))
+        let end = max(start, min(notebook.sheets.count, Int(ceil(viewport.maxY / sheetRowStride)) + 1))
+        for index in Array(visibleSheetRows.keys) where !(start..<end).contains(index) {
+            removeSheetRow(at: index)
+        }
+        let isDark = Theme.isDark
+        for index in start..<end where visibleSheetRows[index] == nil {
+            let sheet = notebook.sheets[index]
+            let url = try? notebook.pageURL(sheet)
+            let key = url.map { thumbnailKey($0, style: notebook.style, isDark: isDark) }
+            let cached = key.flatMap { sheetThumbnails.object(forKey: $0) }
+            let row = SheetPreview(image: cached ?? notebook.style.preview, index: index,
+                                   title: sheet.title(at: index), selected: index == library.sheetIndex, target: self,
+                                   openAction: #selector(changeSheet(_:)), deleteAction: #selector(confirmDeleteSheet(_:)),
+                                   renameAction: #selector(renameSheet(_:)))
+            row.frame = CGRect(x: 4, y: CGFloat(index) * sheetRowStride, width: 126, height: SheetPreview.rowHeight)
+            visibleSheetRows[index] = row
+            sheetDocument.addSubview(row)
+            if let url, let key, cached == nil {
+                enqueueThumbnail(for: url, style: notebook.style, isDark: isDark, key: key, row: row, index: index)
             }
-            context.setFillColor(Theme.ink.cgColor)
-            context.setStrokeColor(Theme.ink.cgColor)
-            for stroke in strokes { stroke.draw(in: context, dirty: page) }
-            return true
+        }
+    }
+
+    private func removeSheetRow(at index: Int) {
+        guard let row = visibleSheetRows.removeValue(forKey: index) else { return }
+        row.thumbnailJob?.cancel()
+        row.removeFromSuperview()
+    }
+
+    private func thumbnailKey(_ url: URL, style: PaperStyle, isDark: Bool) -> NSString {
+        "\(url.path)|\(style.rawValue)|\(isDark)" as NSString
+    }
+
+    private func invalidateThumbnail(at url: URL) {
+        guard let library, !library.notebooks.isEmpty else { return }
+        let notebook = library.notebooks[library.notebookIndex]
+        for isDark in [false, true] {
+            sheetThumbnails.removeObject(forKey: thumbnailKey(url, style: notebook.style, isDark: isDark))
+        }
+        removeSheetRow(at: library.sheetIndex)
+        updateVisibleSheetRows()
+    }
+
+    private func enqueueThumbnail(for url: URL, style: PaperStyle, isDark: Bool, key: NSString,
+                                  row: SheetPreview, index: Int) {
+        let pageSize = Paper.size
+        let size = SheetPreview.pageSize
+        let paperColor = Theme.paper.cgColor, guide = Theme.guide.cgColor, ink = Theme.ink.cgColor
+        let job = BlockOperation { [weak self, weak row] in
+            guard let image = Self.renderSheetThumbnail(url, style: style, pageSize: pageSize, size: size,
+                                                        paperColor: paperColor, guide: guide, lightInk: isDark ? nil : ink)
+            else { return }
+            DispatchQueue.main.async { [weak self, weak row] in
+                guard let self, let row, self.visibleSheetRows[index] === row else { return }
+                let thumbnail = NSImage(cgImage: image, size: size)
+                self.sheetThumbnails.setObject(thumbnail, forKey: key)
+                row.showThumbnail(thumbnail)
+            }
+        }
+        row.thumbnailJob = job
+        sheetThumbnailQueue.addOperation(job)
+    }
+
+    static func renderSheetThumbnail(_ url: URL, style: PaperStyle, pageSize: CGSize, size: CGSize,
+                                     paperColor: CGColor, guide: CGColor, lightInk: CGColor?) -> CGImage? {
+        let w = Int(size.width * 2), h = Int(size.height * 2)
+        guard let context = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
+        context.translateBy(x: 0, y: CGFloat(h))
+        context.scaleBy(x: CGFloat(w) / pageSize.width, y: -CGFloat(h) / pageSize.height)
+        let page = CGRect(origin: .zero, size: pageSize)
+        context.setFillColor(paperColor)
+        context.fill(page)
+        style.draw(in: context, rect: page, guide: guide)
+        for photo in (try? NotebookStorage.readPhotos(at: url)) ?? [] {
+            guard let source = CGImageSourceCreateWithData(photo.png as CFData, nil),
+                  let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceThumbnailMaxPixelSize: max(w, h)
+                  ] as CFDictionary) else { continue }
+            context.saveGState()
+            context.translateBy(x: photo.frame.minX, y: photo.frame.maxY)
+            context.scaleBy(x: 1, y: -1)
+            context.draw(image, in: CGRect(origin: .zero, size: photo.frame.size))
+            context.restoreGState()
+        }
+        for stroke in (try? NotebookStorage.readPage(at: url)) ?? [] {
+            stroke.draw(in: context, dirty: page, highlighted: false, usesLightPaper: lightInk != nil, lightInk: lightInk)
+        }
+        return context.makeImage()
+    }
+
+    @objc private func renameSheet(_ sender: Any) {
+        let index = (sender as? NSButton)?.tag ?? (sender as? NSMenuItem)?.tag
+        guard let index, let library, !library.notebooks.isEmpty else { return }
+        let notebook = library.notebooks[library.notebookIndex]
+        guard notebook.sheets.indices.contains(index) else { return }
+        let sheet = notebook.sheets[index]
+        let prompt = NSAlert()
+        prompt.messageText = "Переименовать лист"
+        prompt.informativeText = "Оставьте поле пустым, чтобы вернуть название «Лист \(index + 1)»."
+        prompt.addButton(withTitle: "Сохранить")
+        prompt.addButton(withTitle: "Отмена").keyEquivalent = "\u{1b}"
+        let input = NSTextField(frame: CGRect(x: 0, y: 0, width: 270, height: 24))
+        input.stringValue = sheet.name ?? ""
+        input.placeholderString = sheet.title(at: index)
+        prompt.accessoryView = input
+        prompt.window.initialFirstResponder = input
+        prompt.beginSheetModal(for: window) { [weak self] response in
+            guard response == .alertFirstButtonReturn, let self else { return }
+            self.applySheetName(input.stringValue, sheetID: sheet.id, notebookID: notebook.documentID)
+        }
+    }
+
+    private func applySheetName(_ title: String, sheetID: UUID, notebookID: UUID?) {
+        guard var next = library, !next.notebooks.isEmpty else { return }
+        var notebook = next.notebooks[next.notebookIndex]
+        guard notebook.documentID == notebookID,
+              let index = notebook.sheets.firstIndex(where: { $0.id == sheetID }) else { return }
+        let previous = notebook.sheets[index].name
+        notebook.sheets[index].rename(to: title)
+        guard previous != notebook.sheets[index].name else { return }
+        do {
+            try NotebookStorage.saveMetadata(notebook, requirePackage: true)
+            next.notebooks[next.notebookIndex] = notebook
+            library = next
+            removeSheetRow(at: index)
+            updateVisibleSheetRows()
+        } catch {
+            showLibraryError("Не удалось переименовать лист.")
         }
     }
 
@@ -1867,7 +2084,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         guard let library, library.notebooks[library.notebookIndex].sheets.indices.contains(sender.tag) else { return }
         let index = sender.tag
         let prompt = NSAlert()
-        prompt.messageText = "Удалить лист \(index + 1)?"
+        let title = library.notebooks[library.notebookIndex].sheets[index].title(at: index)
+        prompt.messageText = "Удалить «\(title)»?"
         prompt.addButton(withTitle: "Отмена")
         prompt.addButton(withTitle: "Удалить").hasDestructiveAction = true
         prompt.beginSheetModal(for: window) { [weak self] result in

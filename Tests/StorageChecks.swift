@@ -12,6 +12,7 @@ enum StorageChecks {
         let base = fm.temporaryDirectory.appendingPathComponent("HandNotes-storage-test-\(UUID())", isDirectory: true)
         defer { try? fm.removeItem(at: base) }
         try fm.createDirectory(at: base, withIntermediateDirectories: true)
+        try App.runDrawerChecks(in: base.appendingPathComponent("drawer-tests", isDirectory: true))
         let fixture = (0..<700).map { i -> Sample in
             let v = Double(i) * 0.1537317
             return Sample(point: CGPoint(x: v, y: cos(v) * 300), pressure: CGFloat((i % 20)) / 19)
@@ -72,6 +73,26 @@ enum StorageChecks {
         try check(reopened.notebooks[0].sheets.last?.id == newSheet.id, "Added sheet persisted")
         try check(Data(contentsOf: reopened.notebooks[0].pageURL(newSheet)).starts(with: Data("bplist00".utf8)),
                   "New blank sheet is a binary page")
+
+        try check(reopened.notebooks[0].sheets[0].title(at: 0) == "Лист 1", "Old sheets get the default title")
+        var named = reopened.notebooks[0]
+        named.sheets[0].rename(to: "  Тема 1: интегралы  ")
+        try NotebookStorage.saveMetadata(named, requirePackage: true)
+        let namedLibrary = try Library.load(in: base)
+        let loadedName = namedLibrary.notebooks[0].sheets[0]
+        try check(loadedName.name == "Тема 1: интегралы" && loadedName.id == first.id, "Sheet title survives reopen without changing its ID")
+        try check(namedLibrary.notebooks[0].sheets[1].name == nil && namedLibrary.notebooks[1].sheets[0].name == nil,
+                  "Siblings and other notebooks are unchanged")
+        try check(NotebookStorage.readPage(at: page).isEmpty && Data(contentsOf: other) == otherBytes,
+                  "Renaming a sheet preserves page contents")
+        named.sheets[0].rename(to: "  ")
+        try NotebookStorage.saveMetadata(named, requirePackage: true)
+        try check(Library.load(in: base).notebooks[0].sheets[0].title(at: 0) == "Лист 1", "Clearing a title restores its default")
+        var missing = Notebook(name: "Missing")
+        missing.packageURL = base.appendingPathComponent("Missing.handnotes")
+        var missingRejected = false
+        do { try NotebookStorage.saveMetadata(missing, requirePackage: true) } catch { missingRejected = true }
+        try check(missingRejected, "Rename does not silently succeed when the notebook is missing")
 
         let singleton = base.appendingPathComponent("legacy-singleton", isDirectory: true)
         try fm.createDirectory(at: singleton, withIntermediateDirectories: true)

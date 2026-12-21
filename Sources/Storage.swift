@@ -55,6 +55,14 @@ struct PagePhoto: Codable, Equatable {
 struct Sheet: Codable, Equatable {
     var id = UUID()
     var template: PaperStyle?
+    var name: String?
+
+    func title(at index: Int) -> String { name ?? "Лист \(index + 1)" }
+
+    mutating func rename(to proposed: String) {
+        let cleaned = proposed.trimmingCharacters(in: .whitespacesAndNewlines)
+        name = cleaned.isEmpty ? nil : cleaned
+    }
 }
 
 struct Notebook: Codable, Equatable {
@@ -242,8 +250,11 @@ enum NotebookStorage {
         return Manifest(version: version, notebook: contents)
     }
 
-    static func saveMetadata(_ notebook: Notebook) throws {
-        guard let url = resolve(notebook) else { return } // Keep links to temporarily missing documents.
+    static func saveMetadata(_ notebook: Notebook, requirePackage: Bool = false) throws {
+        guard let url = resolve(notebook) else {
+            if requirePackage { throw CocoaError(.fileNoSuchFile) }
+            return // Keep links to temporarily missing documents.
+        }
         let current = try readManifest(at: url)
         let next = manifest(for: notebook)
         if next != current {

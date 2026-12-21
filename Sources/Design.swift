@@ -61,9 +61,10 @@ enum PaperStyle: String, CaseIterable, Codable {
         }
     }
 
-    func draw(in context: CGContext, rect: CGRect, step: CGFloat = 20) {
-        context.setStrokeColor(Theme.guide.cgColor)
-        context.setFillColor(Theme.guide.cgColor)
+    func draw(in context: CGContext, rect: CGRect, step: CGFloat = 20, guide: CGColor? = nil) {
+        let guide = guide ?? Theme.guide.cgColor
+        context.setStrokeColor(guide)
+        context.setFillColor(guide)
         context.setLineWidth(0.65)
         let xs = Array(stride(from: floor(rect.minX / step) * step, through: rect.maxX, by: step))
         let ys = Array(stride(from: floor(rect.minY / step) * step, through: rect.maxY, by: step))
@@ -445,15 +446,18 @@ final class SheetPreview: NSView {
     static let rowHeight: CGFloat = 177
     private let page: NSButton
     private let remove: NSButton
+    var thumbnailJob: Operation?
 
-    init(image: NSImage, index: Int, selected: Bool, target: AnyObject,
-         openAction: Selector, deleteAction: Selector) {
+    func showThumbnail(_ image: NSImage) { page.image = image }
+
+    init(image: NSImage, index: Int, title: String, selected: Bool, target: AnyObject,
+         openAction: Selector, deleteAction: Selector, renameAction: Selector) {
         page = NSButton(image: image, target: target, action: openAction)
         remove = NSButton(image: NSImage(systemSymbolName: "xmark", accessibilityDescription: nil)!,
                           target: target, action: deleteAction)
         super.init(frame: .zero)
-        let title = "Лист \(index + 1)"
         page.tag = index
+        page.toolTip = title
         page.isBordered = false
         page.imageScaling = .scaleAxesIndependently
         page.setAccessibilityLabel(title)
@@ -466,6 +470,23 @@ final class SheetPreview: NSView {
         caption.font = .systemFont(ofSize: 11, weight: selected ? .semibold : .regular)
         caption.textColor = selected ? Theme.accent : Theme.muted
         caption.setAccessibilityElement(false)
+        caption.alignment = .center
+        caption.lineBreakMode = .byTruncatingTail
+        caption.toolTip = title
+        let rename = NSButton(image: NSImage(systemSymbolName: "pencil", accessibilityDescription: nil)!,
+                              target: target, action: renameAction)
+        rename.tag = index
+        rename.isBordered = false
+        rename.contentTintColor = Theme.muted
+        rename.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 10, weight: .medium)
+        rename.toolTip = "Переименовать лист"
+        rename.setAccessibilityLabel("Переименовать «\(title)»")
+        let menu = NSMenu()
+        let renameItem = NSMenuItem(title: "Переименовать лист…", action: renameAction, keyEquivalent: "")
+        renameItem.target = target
+        renameItem.tag = index
+        menu.addItem(renameItem)
+        page.menu = menu
 
         remove.tag = index
         remove.isBordered = false
@@ -476,7 +497,7 @@ final class SheetPreview: NSView {
         page.addTrackingArea(NSTrackingArea(rect: .zero,
             options: [.mouseEnteredAndExited, .mouseMoved, .activeInKeyWindow, .inVisibleRect],
             owner: self, userInfo: nil))
-        for view in [page, caption, remove] {
+        for view in [page, caption, rename, remove] {
             addSubview(view)
             view.translatesAutoresizingMaskIntoConstraints = false
         }
@@ -485,8 +506,14 @@ final class SheetPreview: NSView {
             page.centerXAnchor.constraint(equalTo: centerXAnchor),
             page.widthAnchor.constraint(equalToConstant: Self.pageSize.width),
             page.heightAnchor.constraint(equalToConstant: Self.pageSize.height),
+            // Reserve the same space on both sides, so the pencil never shifts the title.
             caption.centerXAnchor.constraint(equalTo: page.centerXAnchor),
+            caption.trailingAnchor.constraint(equalTo: rename.leadingAnchor, constant: -4),
             caption.topAnchor.constraint(equalTo: page.bottomAnchor, constant: 5),
+            rename.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+            rename.centerYAnchor.constraint(equalTo: caption.centerYAnchor),
+            rename.widthAnchor.constraint(equalToConstant: 19),
+            rename.heightAnchor.constraint(equalToConstant: 16),
             remove.leadingAnchor.constraint(equalTo: page.leadingAnchor, constant: 4),
             remove.topAnchor.constraint(equalTo: page.topAnchor, constant: 4),
             remove.widthAnchor.constraint(equalToConstant: 22),
