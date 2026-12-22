@@ -7,12 +7,51 @@ enum StorageChecks {
         if try !predicate() { throw Failure(message: reason) }
     }
 
+    static func checkQuill(in base: URL) throws {
+        try check(PenKind.allCases.map(\.rawValue) == Array(0...5), "Existing pen IDs preserved")
+        let ink = InkSettings(color: .black, thickness: 5, kind: .quill)
+        func stroke(_ a: CGPoint, _ b: CGPoint) -> Stroke {
+            Stroke(samples: [Sample(point: a, pressure: 1), Sample(point: b, pressure: 1)],
+                   usesPressure: false, ink: ink)
+        }
+        let thin = stroke(CGPoint(x: 20, y: 80), CGPoint(x: 80, y: 20))
+        let thick = stroke(CGPoint(x: 20, y: 20), CGPoint(x: 80, y: 80))
+        func paintedPixels(_ stroke: Stroke) throws -> Int {
+            let size = 100
+            guard let context = CGContext(data: nil, width: size, height: size, bitsPerComponent: 8,
+                                          bytesPerRow: size, space: CGColorSpaceCreateDeviceGray(),
+                                          bitmapInfo: CGImageAlphaInfo.none.rawValue),
+                  let data = context.data else { throw Failure(message: "Bitmap allocation") }
+            let rect = CGRect(x: 0, y: 0, width: size, height: size)
+            context.setFillColor(gray: 1, alpha: 1)
+            context.fill(rect)
+            stroke.draw(in: context, dirty: rect, usesLightPaper: true)
+            return UnsafeBufferPointer(start: data.assumingMemoryBound(to: UInt8.self), count: size * size)
+                .filter { $0 < 192 }.count
+        }
+        let thinPixels = try paintedPixels(thin), thickPixels = try paintedPixels(thick)
+        try check(thinPixels > 50 && thickPixels > thinPixels * 3, "Quill direction changes visible width")
+        let dot = Stroke(samples: [thick.samples[0]], usesPressure: false, ink: ink)
+        try check(paintedPixels(dot) > 0, "Quill draws a dot")
+        let path = base.appendingPathComponent("quill.ink")
+        try NotebookStorage.writePage([thin, thick, dot], at: path)
+        let loaded = try NotebookStorage.readPage(at: path)
+        try check(loaded.count == 3 && loaded.allSatisfy { $0.ink?.kind == .quill },
+                  "Quill survives saving and reopening")
+        try check(paintedPixels(loaded[1]) == thickPixels, "Quill renders identically after reopening")
+        let fragments = thick.erasing(from: CGPoint(x: 50, y: 40), to: CGPoint(x: 50, y: 60), radius: 6)
+        try check(fragments?.count == 2 && fragments?.allSatisfy { $0.ink?.kind == .quill } == true,
+                  "Erasing preserves the quill tool on surviving fragments")
+        print("PASS: quill direction, point, round trip and area erasing (\(thinPixels) vs \(thickPixels) dark pixels).")
+    }
+
     static func run() throws {
         let fm = FileManager.default
         let base = fm.temporaryDirectory.appendingPathComponent("HandNotes-storage-test-\(UUID())", isDirectory: true)
         defer { try? fm.removeItem(at: base) }
         try fm.createDirectory(at: base, withIntermediateDirectories: true)
         try App.runDrawerChecks(in: base.appendingPathComponent("drawer-tests", isDirectory: true))
+        try checkQuill(in: base)
         let fixture = (0..<700).map { i -> Sample in
             let v = Double(i) * 0.1537317
             return Sample(point: CGPoint(x: v, y: cos(v) * 300), pressure: CGFloat((i % 20)) / 19)

@@ -1,7 +1,7 @@
 import AppKit
 
 enum PenKind: Int, CaseIterable, Codable {
-    case pencil, pen, brush, marker, highlighter
+    case pencil, pen, brush, marker, highlighter, quill // Append: existing raw values are stored in notes.
 
     var title: String {
         switch self {
@@ -10,11 +10,13 @@ enum PenKind: Int, CaseIterable, Codable {
         case .brush: "Кисть"
         case .marker: "Маркер"
         case .highlighter: "Выделитель"
+        case .quill: "Гусиное перо"
         }
     }
 
     var icon: NSImage? {
         if self == .marker { return Theme.markerIcon }
+        if self == .quill { return Self.quillIcon }
         return NSImage(systemSymbolName: symbol, accessibilityDescription: title)
     }
 
@@ -25,8 +27,34 @@ enum PenKind: Int, CaseIterable, Codable {
         case .brush: "paintbrush.pointed"
         case .marker: "marker"
         case .highlighter: "highlighter"
+        case .quill: "pencil.tip"
         }
     }
+
+    private static let quillIcon: NSImage = {
+        let image = NSImage(size: NSSize(width: 18, height: 18), flipped: true) { _ in
+            NSColor.black.setStroke()
+            let feather = NSBezierPath()
+            feather.lineWidth = 1.2
+            feather.lineCapStyle = .round
+            feather.lineJoinStyle = .round
+            feather.move(to: CGPoint(x: 4.5, y: 13.5))
+            feather.curve(to: CGPoint(x: 15.5, y: 1.8),
+                          controlPoint1: CGPoint(x: 2, y: 6.1), controlPoint2: CGPoint(x: 9.1, y: 1.4))
+            feather.curve(to: CGPoint(x: 4.5, y: 13.5),
+                          controlPoint1: CGPoint(x: 15.6, y: 9.1), controlPoint2: CGPoint(x: 11.6, y: 15))
+            feather.move(to: CGPoint(x: 2.2, y: 16.3))
+            feather.line(to: CGPoint(x: 12.6, y: 4.8))
+            feather.move(to: CGPoint(x: 7.6, y: 10.3))
+            feather.line(to: CGPoint(x: 6.9, y: 6.6))
+            feather.move(to: CGPoint(x: 10.2, y: 7.5))
+            feather.line(to: CGPoint(x: 13.1, y: 7.7))
+            feather.stroke()
+            return true
+        }
+        image.isTemplate = true
+        return image
+    }()
 
     var opacity: CGFloat {
         switch self {
@@ -45,6 +73,7 @@ enum PenKind: Int, CaseIterable, Codable {
         case .brush: pressure.map { 0.5 + 2.5 * $0 } ?? 1.8
         case .marker: 2
         case .highlighter: 4
+        case .quill: pressure.map { 1.65 + 1.15 * max(0, min(1, $0)) } ?? 2.2
         }
     }
 }

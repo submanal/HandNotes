@@ -208,6 +208,10 @@ struct Stroke: Codable {
         context.setLineCap(penKind.flatTip ? .square : .round)
         context.setFillColor(highlighted ? Theme.accent.cgColor : color)
         context.setStrokeColor(highlighted ? Theme.accent.cgColor : color)
+        if penKind == .quill {
+            drawQuill(in: context, dirty: dirty)
+            return
+        }
         var previous = first
         for sample in samples {
             let segment = CGRect(x: min(previous.point.x, sample.point.x),
@@ -230,6 +234,63 @@ struct Stroke: Codable {
                 }
             }
             previous = sample
+        }
+    }
+
+    // Sweep a fixed, angled, elliptical nib, rather than a round line.
+    // The projected nib width varies with travel direction even for a mouse.
+    private func drawQuill(in context: CGContext, dirty: CGRect) {
+        let angle = -CGFloat.pi / 4
+        let ux = cos(angle), uy = sin(angle)
+        let vx = -uy, vy = ux
+        let minorRatio: CGFloat = 0.17
+
+        func stamp(_ sample: Sample) {
+            let a = width(sample) / 2
+            context.saveGState()
+            context.translateBy(x: sample.point.x, y: sample.point.y)
+            context.rotate(by: angle)
+            context.fillEllipse(in: CGRect(x: -a, y: -a * minorRatio,
+                                           width: 2 * a, height: 2 * a * minorRatio))
+            context.restoreGState()
+        }
+        func support(_ sample: Sample, nx: CGFloat, ny: CGFloat) -> CGPoint {
+            let a = width(sample) / 2
+            let b = a * minorRatio
+            let major = nx * ux + ny * uy
+            let minor = nx * vx + ny * vy
+            let denominator = hypot(a * major, b * minor)
+            guard denominator > 0 else { return .zero }
+            return CGPoint(x: (a * a * major * ux + b * b * minor * vx) / denominator,
+                           y: (a * a * major * uy + b * b * minor * vy) / denominator)
+        }
+        guard let first = samples.first else { return }
+        if CGRect(origin: first.point, size: .zero).insetBy(dx: -padding(for: first), dy: -padding(for: first)).intersects(dirty) {
+            stamp(first)
+        }
+        for (from, to) in zip(samples, samples.dropFirst()) {
+            let pad = max(padding(for: from), padding(for: to))
+            let region = CGRect(origin: from.point, size: .zero)
+                .union(CGRect(origin: to.point, size: .zero)).insetBy(dx: -pad, dy: -pad)
+            guard region.intersects(dirty) else { continue }
+            let dx = to.point.x - from.point.x, dy = to.point.y - from.point.y
+            let distance = hypot(dx, dy)
+            if distance > 0.00001 {
+                let nx = -dy / distance, ny = dx / distance
+                let a = support(from, nx: nx, ny: ny), b = support(to, nx: nx, ny: ny)
+                context.beginPath()
+                context.addLines(between: [
+                    CGPoint(x: from.point.x + a.x, y: from.point.y + a.y),
+                    CGPoint(x: to.point.x + b.x, y: to.point.y + b.y),
+                    CGPoint(x: to.point.x - b.x, y: to.point.y - b.y),
+                    CGPoint(x: from.point.x - a.x, y: from.point.y - a.y)
+                ])
+                context.closePath()
+                context.fillPath()
+            }
+            // Round off the corners of the broad nib without leaving gaps.
+            stamp(from)
+            stamp(to)
         }
     }
 }
@@ -418,7 +479,9 @@ final class Paper: NSView {
         if handPoint != nil { return .closedHand }
         if handActive { return .openHand }
         guard eraser || beforeErase != nil || lasso != nil else {
-            return shapeTool != nil || selectionActive ? .crosshair : Theme.writingPointer(for: penInk.kind ?? .pen)
+            if shapeTool != nil || selectionActive { return .crosshair }
+            let kind = penInk.kind ?? .pen
+            return (kind == .pen || kind == .quill) ? .arrow : Theme.writingPointer(for: kind)
         }
         switch eraserMode {
         case .object: return Theme.objectEraserPointer
@@ -1465,6 +1528,19 @@ final class App: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             app.window.orderOut(nil)
         }
         app.showEditor()
+        if app.penControls.isHidden { app.pen.performClick(nil) }
+        try StorageChecks.check(!app.penControls.isHidden && app.penKinds.segmentCount == 6,
+                                "Real pen menu exposes six tools")
+        try StorageChecks.check(app.penKinds.image(forSegment: PenKind.quill.rawValue) != nil,
+                                "Quill has a visible toolbar icon")
+        app.penKinds.selectedSegment = PenKind.quill.rawValue
+        app.penKinds.sendAction(app.penKinds.action, to: app.penKinds.target)
+        try StorageChecks.check(app.paper.penInk.kind == .quill && app.pen.toolTip == "Гусиное перо",
+                                "Selecting the quill from menu updates the drawing tool")
+        app.penKinds.selectedSegment = PenKind.pen.rawValue
+        app.penKinds.sendAction(app.penKinds.action, to: app.penKinds.target)
+        try StorageChecks.check(app.paper.penInk.kind == .pen, "Ordinary pen remains available")
+        print("PASS: quill menu selection, icon and ordinary pen.")
         app.pagesButton.performClick(nil)
         try StorageChecks.check(app.drawerOpen && !app.drawer.isHidden, "Toolbar button opens the drawer")
         try StorageChecks.check(app.visibleSheetRows[0] != nil && app.visibleSheetRows.count < 10,
